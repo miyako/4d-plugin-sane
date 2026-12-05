@@ -11,6 +11,8 @@
 #include "4DPlugin-SANE.h"
 #include <stdexcept>
 #include <memory>
+#include <map>
+#include <mutex>
 
 #pragma mark SANE
 
@@ -59,12 +61,9 @@ SANE_Handle get_device(C_TEXT &device_name)
     return 0;
 }
 
-const SANE_Option_Descriptor *get_option(SANE_Handle device, C_TEXT &option_name, SANE_Int *index)
+const SANE_Option_Descriptor *find_option(SANE_Handle device, const char *name, SANE_Int *index)
 {
-    CUTF8String name;
-    option_name.copyUTF8String(&name);
-    
-    if(device)
+    if(device && name)
     {
         SANE_Int option_index = 0;
         const SANE_Option_Descriptor *option;
@@ -73,14 +72,10 @@ const SANE_Option_Descriptor *get_option(SANE_Handle device, C_TEXT &option_name
             option = sane_get_option_descriptor(device, option_index);
             if(option && option->name)
             {
-                std::string _name = (const char *)option->name;
-                if(name.length() == _name.length())
+                if(strcmp(name, option->name) == 0)
                 {
-                    if(strncmp((char *)name.c_str(), _name.c_str(), _name.length()) == 0)
-                    {
-                        *index = option_index;
-                        return option;
-                    }
+                    *index = option_index;
+                    return option;
                 }
             }
             option_index++;
@@ -89,6 +84,14 @@ const SANE_Option_Descriptor *get_option(SANE_Handle device, C_TEXT &option_name
     
     *index = 0;
     return 0;
+}
+
+const SANE_Option_Descriptor *get_option(SANE_Handle device, C_TEXT &option_name, SANE_Int *index)
+{
+    CUTF8String name;
+    option_name.copyUTF8String(&name);
+    
+    return find_option(device, (const char *)name.c_str(), index);
 }
 
 //from scanimage.c
@@ -127,6 +130,133 @@ void get_resolution(SANE_Handle device,
     
     *dpi_x = dpi;
     *dpi_y = dpi;
+}
+
+// number of SANE_Word needed to hold an option value (at least one)
+size_t words_for(const SANE_Option_Descriptor *option)
+{
+    size_t size = option->size > 0 ? (size_t)option->size : 0;
+    return size > sizeof(SANE_Word) ? (size + sizeof(SANE_Word) - 1) / sizeof(SANE_Word) : 1;
+}
+
+// SANE option values live in the backend state behind the handle: many
+// backends reset them in sane_open(), and SANE Scanners list restarts SANE
+// (sane_exit/sane_init) which discards them too.  The 4D commands are
+// stateless - SANE SET SCAN OPTION closes the device before SANE Scan opens
+// it again - so a value such as "source" = "ADF Duplex" could be gone when
+// the scan started.  Remember the values set through the plugin and replay
+// them on each fresh handle.
+struct option_setting
+{
+    std::string name;
+    std::string value;
+};
+
+std::mutex settings_mutex;
+std::map< std::string, std::vector<option_setting> > settings;
+
+void remember_setting(const std::string &device_name,
+                      const std::string &option_name,
+                      const std::string &value)
+{
+    std::lock_guard<std::mutex> lock(settings_mutex);
+    std::vector<option_setting> &list = settings[device_name];
+    for(size_t i = 0; i < list.size(); ++i)
+    {
+        if(list[i].name == option_name)
+        {
+            list[i].value = value;
+            return;
+        }
+    }
+    option_setting setting = {option_name, value};
+    list.push_back(setting);
+}
+
+bool set_option_value(SANE_Handle device,
+                      SANE_Int option_index,
+                      const SANE_Option_Descriptor *option,
+                      const char *value)
+{
+    if(option == 0 || option->name == 0) return false;
+    if((option->cap & SANE_CAP_SOFT_SELECT) == 0)
+    {
+        printf("%s is not selectable\n", option->name);
+        return false;
+    }
+    
+    // sane_control_option reads option->size bytes from the value
+    // buffer: never hand it a buffer smaller than that
+    size_t size = option->size > 0 ? (size_t)option->size : 0;
+    size_t length = strlen(value);
+    
+    switch (option->type)
+    {
+        case SANE_TYPE_BOOL:
+        case SANE_TYPE_INT:
+        {
+            std::vector<SANE_Word>words(words_for(option), 0);
+            words[0] = atoi(value);
+            return SANE_STATUS_GOOD ==
+            sane_control_option(device, option_index, SANE_ACTION_SET_VALUE, &words[0], 0);
+        }
+        case SANE_TYPE_STRING:
+        {
+            if(size == 0) return false;
+            std::vector<char>buf(size, 0);
+            size_t len = length < size - 1 ? length : size - 1;
+            memcpy (&buf[0], value, len);
+            return SANE_STATUS_GOOD ==
+            sane_control_option(device, option_index, SANE_ACTION_SET_VALUE, &buf[0], 0);
+        }
+        case SANE_TYPE_FIXED:
+        case SANE_TYPE_GROUP:
+        {
+            if(size == sizeof(SANE_Int))
+            {
+                SANE_Int fixed = atoi(value);
+                return SANE_STATUS_GOOD ==
+                sane_control_option(device, option_index, SANE_ACTION_SET_VALUE, &fixed, 0);
+            }
+            if(size == 0) return false;
+            std::vector<SANE_Char>buf(size, 0);
+            size_t len = length < size ? length : size;
+            memcpy (&buf[0], value, len);
+            return SANE_STATUS_GOOD ==
+            sane_control_option(device, option_index, SANE_ACTION_SET_VALUE, &buf[0], 0);
+        }
+        case SANE_TYPE_BUTTON:
+        default:
+            return false;
+    }
+}
+
+void apply_settings(SANE_Handle device, const std::string &device_name)
+{
+    std::vector<option_setting> replay;
+    {
+        std::lock_guard<std::mutex> lock(settings_mutex);
+        std::map< std::string, std::vector<option_setting> >::iterator it = settings.find(device_name);
+        if(it == settings.end()) return;
+        replay = it->second;
+    }
+    
+    for(size_t i = 0; i < replay.size(); ++i)
+    {
+        SANE_Int option_index = 0;
+        const SANE_Option_Descriptor *option =
+        find_option(device, replay[i].name.c_str(), &option_index);
+        if(option == 0)
+        {
+            //changing e.g. "source" can hide the options of another source
+            printf("cannot apply %s\n", replay[i].name.c_str());
+            continue;
+        }
+        if(!set_option_value(device, option_index, option, replay[i].value.c_str()))
+        {
+            printf("failed to apply %s\n", replay[i].name.c_str());
+        }
+    }
 }
 
 }
@@ -738,6 +868,12 @@ void SANE_Scan(PA_PluginParameters params) {
         
         if(device)
         {
+            //a fresh handle starts from the backend defaults: replay the
+            //options set with SANE SET SCAN OPTION (e.g. "source")
+            CUTF8String deviceName;
+            Param1_scanner_id.copyUTF8String(&deviceName);
+            SANE::apply_settings(device, std::string((const char *)deviceName.c_str()));
+            
             SANE::image_type_t image_type = (SANE::image_type_t)Param2_format.getIntValue();
 
             //per session
@@ -1255,13 +1391,6 @@ void SANE_SCAN_OPTION_VALUES(PA_PluginParameters params) {
     return_json_collection(params, json);
 }
 
-// number of SANE_Word needed to hold an option value (at least one)
-static size_t words_for(const SANE_Option_Descriptor *option)
-{
-    size_t size = option->size > 0 ? (size_t)option->size : 0;
-    return size > sizeof(SANE_Word) ? (size + sizeof(SANE_Word) - 1) / sizeof(SANE_Word) : 1;
-}
-
 void SANE_SET_SCAN_OPTION(PA_PluginParameters params) {
     
     PackagePtr pParams = (PackagePtr)params->fParameters;
@@ -1274,108 +1403,39 @@ void SANE_SET_SCAN_OPTION(PA_PluginParameters params) {
     Param2_option.fromParamAtIndex(pParams, 2);
     Param3_value.fromParamAtIndex(pParams, 3);
     
+    CUTF8String deviceName;
+    Param1_scanner_id.copyUTF8String(&deviceName);
+    const std::string device_name((const char *)deviceName.c_str());
+    
+    CUTF8String optionName;
+    Param2_option.copyUTF8String(&optionName);
+    
+    CUTF8String valueString;
+    Param3_value.copyUTF8String(&valueString);
+    
     //SANE::isReady is tested in get_device
     SANE_Handle device = SANE::get_device(Param1_scanner_id);
     
     if(device)
     {
-        CUTF8String valueString;
-        Param3_value.copyUTF8String(&valueString);
+        //settle earlier values first: later options can depend on them
+        //(e.g. the modes available after selecting "source")
+        SANE::apply_settings(device, device_name);
+        
         SANE_Int option_index = 0;
-        const SANE_Option_Descriptor *option = SANE::get_option(device, Param2_option, &option_index);
+        const SANE_Option_Descriptor *option =
+        SANE::find_option(device, (const char *)optionName.c_str(), &option_index);
         if(option)
         {
-            if((option->cap & SANE_CAP_SOFT_SELECT) != 0)
+            std::string option_name(option->name);
+            std::string value((const char *)valueString.c_str(), valueString.length());
+            if(SANE::set_option_value(device, option_index, option, value.c_str()))
             {
-                // sane_control_option reads option->size bytes from the value
-                // buffer: never hand it a buffer smaller than that
-                size_t size = option->size > 0 ? (size_t)option->size : 0;
-                switch (option->type)
-                {
-                    case SANE_TYPE_BOOL:
-                    case SANE_TYPE_INT:
-                    {
-                        std::vector<SANE_Word>words(words_for(option), 0);
-                        words[0] = atoi((const char *)valueString.c_str());
-                        if(SANE_STATUS_GOOD !=
-                           sane_control_option(device,
-                                               option_index,
-                                               SANE_ACTION_SET_VALUE,
-                                               &words[0],
-                                               0))
-                        {
-                            printf ("failed to set %s\n", option->name);
-                        }
-                    }
-                        break;
-                    case SANE_TYPE_STRING:
-                    {
-                        if(size != 0)
-                        {
-                            std::vector<char>buf(size, 0);
-                            size_t len = valueString.length();
-                            if(len > size - 1) len = size - 1;
-                            memcpy (&buf[0], valueString.c_str(), len);
-                            if(SANE_STATUS_GOOD !=
-                               sane_control_option(device,
-                                                   option_index,
-                                                   SANE_ACTION_SET_VALUE,
-                                                   &buf[0],
-                                                   0))
-                            {
-                                printf ("failed to set %s\n", option->name);
-                            }
-                        }
-                    }
-                        break;
-                    case SANE_TYPE_FIXED:
-                    case SANE_TYPE_GROUP:
-                    {
-                        switch (option->size)
-                        {
-                            case sizeof(SANE_Int):
-                            {
-                                SANE_Int value = atoi((const char *)valueString.c_str());
-                                if(SANE_STATUS_GOOD !=
-                                   sane_control_option(device,
-                                                       option_index,
-                                                       SANE_ACTION_SET_VALUE,
-                                                       &value,
-                                                       0))
-                                {
-                                    printf ("failed to set %s\n", option->name);
-                                }
-                            }
-                                break;
-                            default:
-                            {
-                                if(size != 0)
-                                {
-                                    std::vector<SANE_Char>buf(size, 0);
-                                    size_t len = valueString.length();
-                                    if(len > size) len = size;
-                                    memcpy (&buf[0], valueString.c_str(), len);
-                                    if(SANE_STATUS_GOOD !=
-                                       sane_control_option(device,
-                                                           option_index,
-                                                           SANE_ACTION_SET_VALUE,
-                                                           &buf[0],
-                                                           0))
-                                    {
-                                        printf ("failed to set %s\n", option->name);
-                                    }
-                                }
-                            }
-                                break;
-                        }
-                    }
-                        break;
-                    case SANE_TYPE_BUTTON:
-                        break;
-                }
+                //replay on the next handle, e.g. the one SANE Scan opens
+                SANE::remember_setting(device_name, option_name, value);
             }else
             {
-                printf("%s is not selectable\n", option->name);
+                printf ("failed to set %s\n", option->name);
             }
         }
         sane_close(device);
@@ -1399,6 +1459,12 @@ void SANE_Get_scan_option(PA_PluginParameters params) {
     
     if(device)
     {
+        //report the value SANE SET SCAN OPTION left behind, not the default
+        //the backend restored in sane_open()
+        CUTF8String deviceName;
+        Param1_scanner_id.copyUTF8String(&deviceName);
+        SANE::apply_settings(device, std::string((const char *)deviceName.c_str()));
+        
         SANE_Int option_index = 0;
         CUTF8String valueString;
         const SANE_Option_Descriptor *option = SANE::get_option(device, Param2_option, &option_index);
@@ -1411,7 +1477,7 @@ void SANE_Get_scan_option(PA_PluginParameters params) {
                     case SANE_TYPE_BOOL:
                     {
                         // the backend writes option->size bytes: size the buffer for it
-                        std::vector<SANE_Word>words(words_for(option), 0);
+                        std::vector<SANE_Word>words(SANE::words_for(option), 0);
                         if(SANE_STATUS_GOOD !=
                            sane_control_option(device,
                                                option_index,
@@ -1427,7 +1493,7 @@ void SANE_Get_scan_option(PA_PluginParameters params) {
                         break;
                     case SANE_TYPE_INT:
                     {
-                        std::vector<SANE_Word>words(words_for(option), 0);
+                        std::vector<SANE_Word>words(SANE::words_for(option), 0);
                         if(SANE_STATUS_GOOD  !=
                            sane_control_option(device,
                                                option_index,

@@ -50,6 +50,9 @@ bool failStringRead = false, failPicture = false, failElement = false;
 int failCreateAfter = -1;
 int checks = 0, failures = 0, starts = 0, readStep = 0;
 std::string fixture = "ASCII";
+std::string openDefault;      // value a backend restores on every sane_open
+std::string handleValue;      // option value of the currently open handle
+std::string scanValue;        // option value sane_start observed
 Text lastJson;
 
 void check(bool ok, const std::string& name) {
@@ -298,7 +301,11 @@ extern "C" SANE_Status sane_get_devices(const SANE_Device*** out, SANE_Bool) {
     *out = list; return SANE_STATUS_GOOD;
 }
 extern "C" SANE_Status sane_open(SANE_String_Const name, SANE_Handle* h) {
-    require(std::string(name) == fixture); *h = reinterpret_cast<void*>(1); return SANE_STATUS_GOOD;
+    require(std::string(name) == fixture);
+    // A real backend starts every option from its default: anything set on a
+    // previous handle is gone unless the frontend sets it again.
+    handleValue = openDefault.empty() ? fixture : openDefault;
+    *h = reinterpret_cast<void*>(1); return SANE_STATUS_GOOD;
 }
 extern "C" void sane_close(SANE_Handle h) { require(h == reinterpret_cast<void*>(1)); }
 extern "C" const SANE_Option_Descriptor* sane_get_option_descriptor(SANE_Handle, SANE_Int i) {
@@ -311,11 +318,12 @@ extern "C" const SANE_Option_Descriptor* sane_get_option_descriptor(SANE_Handle,
     return &option;
 }
 extern "C" SANE_Status sane_control_option(SANE_Handle, SANE_Int, SANE_Action action, void* value, SANE_Int*) {
-    if (action == SANE_ACTION_GET_VALUE) std::strcpy(static_cast<char*>(value), fixture.c_str());
-    else require(std::string(static_cast<char*>(value)) == fixture);
+    if (action == SANE_ACTION_GET_VALUE) std::strcpy(static_cast<char*>(value), handleValue.c_str());
+    else handleValue = static_cast<const char*>(value);
     return SANE_STATUS_GOOD;
 }
 extern "C" SANE_Status sane_start(SANE_Handle) {
+    scanValue = handleValue;
     readStep = 0; return starts++ == 0 ? SANE_STATUS_GOOD : SANE_STATUS_NO_DOCS;
 }
 extern "C" SANE_Status sane_set_io_mode(SANE_Handle, SANE_Bool) { return SANE_STATUS_GOOD; }
@@ -683,6 +691,47 @@ int main(int argc, char** argv) {
             check(elements[result].size() == 1 &&
                   pictures.count(elements[result][0].uValue.fPicture), "dispatcher scan picture handoff");
             PA_DisposeCollection(result); dispose(id); balance("dispatcher scan picture balance");
+        }
+        {
+            // SANE SET SCAN OPTION and SANE Scan use different handles: the
+            // value must be replayed on the handle that scans, or "source" =
+            // "ADF Duplex" silently falls back to the backend default.
+            fixture = "fixture:ADF";
+            openDefault = "Flatbed";
+            scanValue.clear();
+            PA_Unistring id = make(text(fixture.c_str()).c_str());
+            PA_Unistring option = make(text(fixture.c_str()).c_str());
+            PA_Unistring value = make(text("ADF Duplex").c_str());
+            dispatch(4, {&id, &option, &value});
+            check(scanValue.empty(), "option set does not start a scan");
+
+            sLONG_PTR format = 2;
+            PA_CollectionRef result = nullptr;
+            starts = 0;
+            dispatch(2, {&id, &format}, &result);
+            check(scanValue == "ADF Duplex", "scan handle replays the option set on an earlier handle");
+            check(elements[result].size() == 1, "scan after option replay still yields a picture");
+            PA_DisposeCollection(result);
+
+            PA_Unistring output = {}; PA_Unistring* out = &output;
+            dispatch(5, {&id, &option}, &out);
+            check(Text(output.fString, output.fLength) == text("ADF Duplex"),
+                  "get reflects the remembered option");
+            dispose(output);
+
+            // Another device keeps its own default.
+            fixture = "fixture:other";
+            openDefault = "Flatbed";
+            PA_Unistring other = make(text(fixture.c_str()).c_str());
+            PA_CollectionRef otherResult = nullptr;
+            starts = 0; scanValue.clear();
+            dispatch(2, {&other, &format}, &otherResult);
+            check(scanValue == "Flatbed", "remembered options are per device");
+            PA_DisposeCollection(otherResult); dispose(other);
+
+            dispose(value); dispose(option); dispose(id);
+            openDefault.clear();
+            balance("option persistence across handles balance");
         }
         fixture = "ASCII";
         for (int selector : {1, 3}) {

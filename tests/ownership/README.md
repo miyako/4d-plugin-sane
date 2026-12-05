@@ -128,10 +128,10 @@ The conclusions come from this complete SDK, not function names:
 
 ## Results
 
-The identical final harness on the immutable baseline produces **169 main
-checks: 60 exact named failures and 109 passing controls**. The ordered
+The identical final harness on the immutable baseline produces **175 main
+checks: 63 exact named failures and 112 passing controls**. The ordered
 `FAIL ...` lines (including duplicates and final newline) hash to SHA-256
-`3a846a69ab2a764188549a108dd434fb63d90c95c9e4c3694cacfddf63302786`.
+`27080996a33c1fa17f50f29249ca296fbe884b319c8fbfc4135437b6c26b171e`.
 `--expect-baseline` asserts that identity, counts and real child exit codes.
 
 Both separately named baseline processes, `--resize-failure` (direct wrapper)
@@ -139,7 +139,7 @@ and `--dispatcher-resize-failure` (actual exported consumer), abort with
 ASan `heap-buffer-overflow` in `PA_SetStringInArray`, at protected SDK line
 4945. They are expected/asserted failures, not normal test passes.
 
-The fixed source passes **169 main checks plus 2 direct-wrapper and 2
+The fixed source passes **175 main checks plus 2 direct-wrapper and 2
 exported-dispatcher resize-error checks**, with child exit codes `[0, 0, 0]`.
 Cases cover ASCII/BMP/supplementary/empty text, exact byte/unit lengths and
 terminators, descriptor replacement/reuse and element zero, rejected

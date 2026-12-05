@@ -100,15 +100,15 @@ with tempfile.TemporaryDirectory(prefix="sane-ownership-") as directory:
         failures = "\n".join(line for line in outputs[0].splitlines()
                              if line.startswith("FAIL ")) + "\n"
         signature = hashlib.sha256(failures.encode()).hexdigest()
-        expected = "3a846a69ab2a764188549a108dd434fb63d90c95c9e4c3694cacfddf63302786"
-        if not (results == [1, -6, -6] and "checks=169 failures=60" in outputs[0]
+        expected = "27080996a33c1fa17f50f29249ca296fbe884b319c8fbfc4135437b6c26b171e"
+        if not (results == [1, -6, -6] and "checks=175 failures=63" in outputs[0]
                 and signature == expected
                 and "AddressSanitizer: heap-buffer-overflow" in outputs[1]
                 and "PA_SetStringInArray" in outputs[1]
                 and "AddressSanitizer: heap-buffer-overflow" in outputs[2]
                 and "PA_SetStringInArray" in outputs[2]):
             raise RuntimeError("Unexpected baseline result/signature: " + signature)
-        print("PASS immutable baseline: 60 exact named failures, 109 controls; "
+        print("PASS immutable baseline: 63 exact named failures, 112 controls; "
               "isolated wrapper and dispatcher failed-resize ASan overflows asserted", flush=True)
         sys.exit(0)
     sys.exit(1 if any(results) else 0)

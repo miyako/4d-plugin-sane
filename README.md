@@ -114,7 +114,7 @@ SANE Scan ( scanner ; format ) -> Collection
 
 ### Description
 
-Opens the scanner, then starts one scan after another until the backend reports that there are no more documents (empty feeder) or an error, and returns the pages in order. Set the mode, resolution, source etc. beforehand with [SANE SET SCAN OPTION](#sane-set-scan-option). Any `format` other than 0 gives PNG.
+Opens the scanner, then starts one scan after another until the backend reports that there are no more documents (empty feeder) or an error, and returns the pages in order. Set the mode, resolution, source etc. beforehand with [SANE SET SCAN OPTION](#sane-set-scan-option); the plugin re-applies them on the handle that scans. Any `format` other than 0 gives PNG.
 
 The loop ends when the backend refuses to start another scan. With a sheet feeder that happens when the feeder is empty. Whether a flatbed backend refuses a second start (and so returns one page) is backend-specific and not verified.
 
@@ -275,9 +275,9 @@ Opens the scanner, sets the option, and closes the scanner again. Options whose 
 | `FIXED` (size 4) | **Raw fixed-point integer**: `"300"` sets 300/65536. Pass the value × 65536 (e.g. `"19660800"` for 300) |
 | `BUTTON` | Ignored |
 
-A value the backend rejects is ignored silently.
+A value the backend rejects is not remembered.
 
-Each call opens and closes the device. Whether a value set this way is still in effect for the next [SANE Scan](#sane-scan), which opens the device again, depends on the backend: the plugin's own test code relies on it, but SANE doesn't guarantee it (not verified for every backend).
+Each call opens and closes the device, and neither `sane_open` nor the SANE restart performed by [SANE Scanners list](#sane-scanners-list) is required to keep option values: a fresh handle can start from the backend default (the `fujitsu` backend does this for `source`). The plugin therefore remembers the values set this way and re-applies them, in the order they were set, on every handle it opens for that scanner afterwards: the next [SANE Scan](#sane-scan), which opens the device again, starts with them (so `"source"` = `"ADF Duplex"` really reaches the scan), and [SANE Get scan option](#sane-get-scan-option) reports them. Remembered values are kept per scanner name until 4D quits.
 
 Since this version, a string longer than the option's size is truncated instead of overflowing a buffer, and array options get a buffer of the right size.
 
@@ -321,7 +321,7 @@ SANE Get scan option ( scanner ; option ) -> Text
 
 ### Description
 
-Opens the scanner, reads the option, and closes the scanner. The value is formatted according to the option's type:
+Opens the scanner, re-applies the values remembered from [SANE SET SCAN OPTION](#sane-set-scan-option), reads the option, and closes the scanner. The result therefore matches what the last set command stored, rather than the backend default a fresh handle would report. The value is formatted according to the option's type:
 
 | Type | Result |
 |---|---|
